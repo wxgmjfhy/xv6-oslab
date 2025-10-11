@@ -291,6 +291,14 @@ void reparent(struct proc *p) {
   }
 }
 
+const char* procstate_names[] = {
+  "UNUSED",
+  "SLEEPING",
+  "RUNNABLE",
+  "RUNNING",
+  "ZOMBIE"
+};
+
 // Exit the current process.  Does not return.
 // An exited process remains in the zombie state
 // until its parent calls wait().
@@ -298,6 +306,20 @@ void exit(int status) {
   struct proc *p = myproc();
 
   if (p == initproc) panic("init exiting");
+
+  // proc info
+  if (p->parent) {
+    exit_info("proc %d exit, parent pid %d, name %s, state %s\n", p->pid, p->parent->pid, p->parent->name, procstate_names[p->parent->state]);
+  }
+
+  struct proc *pp;
+
+  int num = 0;
+  for (pp = proc; pp < &proc[NPROC]; pp++) {
+    if (pp->parent == p) {
+      exit_info("proc %d exit, child %d, pid %d, name %s, state %s\n", p->pid, num++, pp->pid, pp->name, procstate_names[pp->state]);
+    }
+  }
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
@@ -356,7 +378,7 @@ void exit(int status) {
 
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
-int wait(uint64 addr) {
+int wait(uint64 addr, int flags) {
   struct proc *np;
   int havekids, pid;
   struct proc *p = myproc();
@@ -400,8 +422,15 @@ int wait(uint64 addr) {
       return -1;
     }
 
-    // Wait for a child to exit.
-    sleep(p, &p->lock);  // DOC: wait-sleep
+    if (flags == 0) {
+      sleep(p, &p->lock);
+    } else {
+      release(&p->lock);
+      return -1;
+    }
+
+    // // Wait for a child to exit.
+    // sleep(p, &p->lock);  // DOC: wait-sleep
   }
 }
 

@@ -20,8 +20,10 @@ uint64 sys_fork(void) { return fork(); }
 
 uint64 sys_wait(void) {
   uint64 p;
+  int flags;
   if (argaddr(0, &p) < 0) return -1;
-  return wait(p);
+  if (argint(1, &flags) < 0) return -1;
+  return wait(p, flags);
 }
 
 uint64 sys_sbrk(void) {
@@ -79,5 +81,57 @@ uint64 sys_rename(void) {
   struct proc *p = myproc();
   memmove(p->name, name, len);
   p->name[len] = '\0';
+  return 0;
+}
+
+extern struct proc proc[NPROC];
+
+uint64 sys_yield(void) {
+  struct proc *now = myproc();
+
+  printf("Save the context of the process to the memory region from address %p to %p\n", &now->context, (char *)&now->context + sizeof(struct context));
+
+  acquire(&now->lock);
+  printf("Current running process pid is %d and user pc is %p\n", now->pid, now->trapframe->epc);
+  release(&now->lock);
+
+  struct proc *nxt, *p;
+
+  for (;;) {
+    intr_on();
+    
+    int found = 0;
+    for (p = now + 1; p < &proc[NPROC] && found == 0; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE) {
+        found = 1;
+        nxt = p;
+      }
+      release(&p->lock);
+    }
+
+    if (found) {
+      break;
+    }
+
+    for (p = proc; p < now && found == 0; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE) {
+        found = 1;
+        nxt = p;
+      }
+      release(&p->lock);
+    }
+
+    if (found) {
+      break;
+    }
+  }
+
+  acquire(&nxt->lock);
+  printf("Next runnable process pid is %d and user pc is %p\n", nxt->pid, nxt->trapframe->epc);
+  release(&nxt->lock);
+
+  yield();
   return 0;
 }
