@@ -97,6 +97,20 @@ int exec(char *path, char **argv) {
   p->trapframe->sp = sp;          // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
 
+  pagetable_t k_pagetable = proc_kvminit();
+  mappages(k_pagetable, p->kstack, PGSIZE, p->kstack_pa, PTE_R | PTE_W);
+
+  pagetable_t oldk_pagetable = p->k_pagetable;
+  p->k_pagetable = k_pagetable;
+  w_satp(MAKE_SATP(p->k_pagetable));
+  sfence_vma();
+  kfreewalk(oldk_pagetable);
+
+  sync_pagetable(p->k_pagetable, p->pagetable);
+
+  if (p->pid == 1) {
+    vmprint(p->pagetable);
+  }
   return argc;  // this ends up in a0, the first argument to main(argc, argv)
 
 bad:

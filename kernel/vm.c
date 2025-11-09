@@ -45,6 +45,35 @@ void kvminit() {
   kvmmap(TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
 }
 
+pagetable_t proc_kvminit() {
+  pagetable_t k_pagetable = (pagetable_t)kalloc();
+  memset(k_pagetable, 0, PGSIZE);
+
+  // uart registers
+  mappages(k_pagetable, UART0, PGSIZE, UART0, PTE_R | PTE_W);
+
+  // virtio mmio disk interface
+  mappages(k_pagetable, VIRTIO0, PGSIZE, VIRTIO0, PTE_R | PTE_W);
+
+  // // CLINT
+  // mappages(k_pagetable, CLINT, 0x10000, CLINT, PTE_R | PTE_W);
+
+  // PLIC
+  mappages(k_pagetable, PLIC, 0x400000, PLIC, PTE_R | PTE_W);
+
+  // map kernel text executable and read-only.
+  mappages(k_pagetable, KERNBASE, (uint64)etext - KERNBASE, KERNBASE, PTE_R | PTE_X);
+
+  // map kernel data and the physical RAM we'll make use of.
+  mappages(k_pagetable, (uint64)etext, PHYSTOP - (uint64)etext, (uint64)etext, PTE_R | PTE_W);
+
+  // map the trampoline for trap entry/exit to
+  // the highest virtual address in the kernel.
+  mappages(k_pagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X);
+
+  return k_pagetable;
+}
+
 // Switch h/w page table register to the kernel's page table,
 // and enable paging.
 void kvminithart() {
@@ -243,6 +272,26 @@ void freewalk(pagetable_t pagetable) {
   kfree((void *)pagetable);
 }
 
+void _kfreewalk(pagetable_t pagetable, uint64 va, int level) {
+  for (int i = 0; i < 512; i++) {
+    if ((pagetable[i] & PTE_V) == 0) continue;
+
+    if ((pagetable[i] & (PTE_R | PTE_W | PTE_X)) == 0 && level == 2) {
+      _kfreewalk((pagetable_t)PTE2PA(pagetable[i]), ((va + i) << 9), level - 1);
+    }
+
+    if (!(level == 1 && (((va + i) << (level * 9)) << PGSHIFT) < PLIC)) {
+      kfree((void *)PTE2PA(pagetable[i]));
+      pagetable[i] = 0;
+    }
+  }
+}
+
+void kfreewalk(pagetable_t pagetable) {
+  _kfreewalk(pagetable, 0, 2);
+  kfree((void *)pagetable);
+}
+
 // Free user memory pages,
 // then free page-table pages.
 void uvmfree(pagetable_t pagetable, uint64 sz) {
@@ -316,6 +365,11 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
+  w_sstatus(r_sstatus() | (1 << 18));
+  int ret = copyin_new(pagetable, dst, srcva, len);
+  w_sstatus(r_sstatus() & ~(1 << 18));
+  return ret;
+
   uint64 n, va0, pa0;
 
   while (len > 0) {
@@ -338,6 +392,11 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
+  w_sstatus(r_sstatus() | (1 << 18));
+  int ret = copyinstr_new(pagetable, dst, srcva, max);
+  w_sstatus(r_sstatus() & ~(1 << 18));
+  return ret;
+
   uint64 n, va0, pa0;
   int got_null = 0;
 
@@ -378,4 +437,65 @@ int test_pagetable() {
   uint64 gsatp = MAKE_SATP(kernel_pagetable);
   printf("test_pagetable: %d\n", satp != gsatp);
   return satp != gsatp;
+}
+
+void _vmprint(pagetable_t pgtbl, uint64 va, int depth) {
+  static char flags[5];
+  // there are 2^9 = 512 PTEs in a page table.
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pgtbl[i];
+    if (!(pte & PTE_V)) continue;
+    
+    flags[0] = (pte & PTE_R) ? 'r' : '-';
+    flags[1] = (pte & PTE_W) ? 'w' : '-';
+    flags[2] = (pte & PTE_X) ? 'x' : '-';
+    flags[3] = (pte & PTE_U) ? 'u' : '-';
+    flags[4] = 0;
+    
+    for (int t = 0; t < depth; t++) {
+      printf("||   ");
+    }
+    
+    if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+      printf("||idx: %d: pa: %p, flags: %s\n", i, PTE2PA(pte), flags);
+      // this PTE points to a lower-level page table.
+      uint64 child = PTE2PA(pte);
+      _vmprint((pagetable_t)child, ((va + i) << 9), depth + 1);
+    } else {
+      printf("||idx: %d: va: %p -> pa: %p, flags: %s\n", i, ((va + i) << PGSHIFT), PTE2PA(pte), flags);
+    }
+  } 
+}
+
+void vmprint(pagetable_t pgtbl) {
+  printf("page table %p\n", pgtbl);
+  _vmprint(pgtbl, 0, 0);
+}
+
+int _sync_pagetable(pagetable_t kpagetable, pagetable_t pagetable, uint64 va, int level) {
+  for (int i = 0; i < 512; i++) {
+    if ((((va + i) << (level * 9)) << PGSHIFT) >= PLIC) break;
+    if ((pagetable[i] & PTE_V) == 0) continue;
+
+    if ((kpagetable[i] & PTE_V) == 0 && (pagetable[i] & (PTE_R | PTE_W | PTE_X)) == 0 && level == 2) {
+      pagetable_t pa = (pde_t *)kalloc();
+      if (pa == 0) return -1;
+      memset(pa, 0, PGSIZE);
+      kpagetable[i] = PA2PTE(pa) | (pagetable[i] & (PTE_V | PTE_R | PTE_W | PTE_X));
+    }
+
+    if ((pagetable[i] & (PTE_R | PTE_W | PTE_X)) == 0 && level == 2) {
+      if (_sync_pagetable((pagetable_t)PTE2PA(kpagetable[i]), (pagetable_t)PTE2PA(pagetable[i]), ((va + i) << 9), level - 1) != 0) {
+        return -1;
+      }
+    } else {
+      kpagetable[i] = pagetable[i];
+    }
+  }
+
+  return 0;
+}
+
+int sync_pagetable(pagetable_t kpagetable, pagetable_t pagetable) {
+  return _sync_pagetable(kpagetable, pagetable, 0, 2);
 }
